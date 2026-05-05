@@ -1,0 +1,13 @@
+diff --git a/gateway/platforms/base.py b/gateway/platforms/base.py
+index 78e0dd7e2..bad8a9e90 100644
+--- a/gateway/platforms/base.py
++++ b/gateway/platforms/base.py
+@@ -1902,7 +1902,7 @@ class BasePlatformAdapter(ABC):
+             if len(path) >= 2 and path[0] == path[-1] and path[0] in "`\"'":
+                 path = path[1:-1].strip()
+             path = path.lstrip("`\"'").rstrip("`\"',.;:)}]")
+-            if path:
++            if path and os.path.isfile(os.path.expanduser(path)):
+                 media.append((os.path.expanduser(path), has_voice_tag))
+ 
+         # Remove MEDIA tags from content (including surrounding quote/backtick wrappers)

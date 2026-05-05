@@ -1,0 +1,27 @@
+diff --git a/gateway/run.py b/gateway/run.py
+index 86076bf0b..94660e156 100644
+--- a/gateway/run.py
++++ b/gateway/run.py
+@@ -6525,6 +6525,22 @@ class GatewayRunner:
+                         logger.debug("trailing footer send failed: %s", _e)
+                 return None
+ 
++            # ── Non-streaming path: also deliver any MEDIA files ──
++            # MEDIA: tags embedded in non-streaming responses would be sent
++            # as-is in the text, making users see raw file paths instead of
++            # actual file attachments.  Reuse the same delivery helper and
++            # strip the tags from the response text before returning.
++            if response and not agent_result.get("failed"):
++                _media_adapter = self.adapters.get(source.platform)
++                if _media_adapter and "MEDIA:" in response:
++                    await self._deliver_media_from_response(
++                        response, event, _media_adapter,
++                    )
++                    # Strip MEDIA tags from response text so user doesn't
++                    # see raw paths — extract_media returns cleaned text
++                    # as its second element.
++                    _, response = _media_adapter.extract_media(response)
++
+             return response
+             
+         except Exception as e:

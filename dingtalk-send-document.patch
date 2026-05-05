@@ -1,0 +1,203 @@
+diff --git a/gateway/platforms/dingtalk.py b/gateway/platforms/dingtalk.py
+index f1520e22c..6d3bb2469 100644
+--- a/gateway/platforms/dingtalk.py
++++ b/gateway/platforms/dingtalk.py
+@@ -860,6 +860,149 @@ class DingTalkAdapter(BasePlatformAdapter):
+             logger.error("[%s] Send error: %s", self.name, e)
+             return SendResult(success=False, error=str(e))
+ 
++    async def send_document(
++        self,
++        chat_id: str,
++        file_path: str,
++        caption: Optional[str] = None,
++        file_name: Optional[str] = None,
++        reply_to: Optional[str] = None,
++        **kwargs,
++    ) -> SendResult:
++        """Send a file to a DingTalk conversation.
++
++        Uploads the file to DingTalk's Robot media service, then delivers via
++        the Robot SDK (OrgGroupSend for group chats, BatchSendOTO for DMs).
++        Falls back to the base-class text stub on any failure.
++        """
++        import mimetypes
++        import os
++
++        if not self._http_client:
++            return await super().send_document(
++                chat_id=chat_id, file_path=file_path, caption=caption,
++                file_name=file_name, reply_to=reply_to, **kwargs,
++            )
++
++        resolved_name = file_name or os.path.basename(file_path)
++
++        # Step 1: Obtain a fresh access token.
++        token = await self._get_access_token()
++        if not token:
++            logger.warning(
++                "[%s] send_document: no access token, falling back to text", self.name
++            )
++            return await super().send_document(
++                chat_id=chat_id, file_path=file_path, caption=caption,
++                file_name=file_name, reply_to=reply_to, **kwargs,
++            )
++
++        # Step 2: Upload the file to DingTalk Robot media service.
++        media_id: Optional[str] = None
++        try:
++            mime_type, _ = mimetypes.guess_type(resolved_name)
++            mime_type = mime_type or "application/octet-stream"
++            with open(file_path, "rb") as fh:
++                file_data = fh.read()
++
++            resp = await self._http_client.post(
++                "https://oapi.dingtalk.com/media/upload",
++                params={"access_token": token, "type": "file"},
++                files={"media": (resolved_name, file_data, mime_type)},
++                timeout=30.0,
++            )
++            body = resp.json()
++            if resp.status_code < 300 and body.get("errcode") == 0 and "media_id" in body:
++                media_id = body["media_id"]
++                logger.info(
++                    "[%s] send_document: uploaded '%s' → media_id=%s",
++                    self.name, resolved_name, media_id,
++                )
++            else:
++                logger.warning(
++                    "[%s] send_document: upload failed HTTP %d: %s",
++                    self.name, resp.status_code, str(body)[:200],
++                )
++        except Exception as exc:
++            logger.error("[%s] send_document: upload error: %s", self.name, exc)
++
++        if not media_id:
++            return await super().send_document(
++                chat_id=chat_id, file_path=file_path, caption=caption,
++                file_name=file_name, reply_to=reply_to, **kwargs,
++            )
++
++        # Step 3: Determine chat type from stored message context.
++        context_msg = self._message_contexts.get(chat_id)
++        is_group = False
++        sender_staff_id: Optional[str] = None
++        if context_msg:
++            is_group = str(getattr(context_msg, "conversation_type", "1")) == "2"
++            sender_staff_id = getattr(context_msg, "sender_staff_id", None) or None
++
++        # msg_param for sampleFile: mediaId + optional fileName
++        ext = os.path.splitext(resolved_name)[1].lstrip(".") or "file"
++        msg_param = json.dumps(
++            {"mediaId": media_id, "fileName": resolved_name, "fileType": ext}
++        )
++
++        # Step 4: Send via Robot SDK.
++        try:
++            if not (self._robot_sdk and CARD_SDK_AVAILABLE):
++                raise RuntimeError("Robot SDK not available")
++
++            runtime = tea_util_models.RuntimeOptions()
++
++            if is_group:
++                request = dingtalk_robot_models.OrgGroupSendRequest(
++                    msg_key="sampleFile",
++                    msg_param=msg_param,
++                    open_conversation_id=chat_id,
++                    robot_code=self._robot_code,
++                )
++                sdk_headers = dingtalk_robot_models.OrgGroupSendHeaders(
++                    x_acs_dingtalk_access_token=token,
++                )
++                await self._robot_sdk.org_group_send_with_options_async(
++                    request, sdk_headers, runtime
++                )
++                logger.info(
++                    "[%s] send_document: file sent to group chat_id=%s", self.name, chat_id
++                )
++            else:
++                # DM: BatchSendOTO requires staffId (user_ids field).
++                uid = sender_staff_id or chat_id
++                request = dingtalk_robot_models.BatchSendOTORequest(
++                    msg_key="sampleFile",
++                    msg_param=msg_param,
++                    robot_code=self._robot_code,
++                    user_ids=[uid],
++                )
++                sdk_headers = dingtalk_robot_models.BatchSendOTOHeaders(
++                    x_acs_dingtalk_access_token=token,
++                )
++                await self._robot_sdk.batch_send_otowith_options_async(
++                    request, sdk_headers, runtime
++                )
++                logger.info(
++                    "[%s] send_document: file sent to DM chat_id=%s uid=%s",
++                    self.name, chat_id, uid,
++                )
++
++            if caption:
++                await self.send(chat_id=chat_id, content=caption, reply_to=reply_to)
++
++            return SendResult(success=True, message_id=uuid.uuid4().hex[:12])
++
++        except Exception as exc:
++            logger.error(
++                "[%s] send_document: Robot SDK send error: %s", self.name, exc
++            )
++            return await super().send_document(
++                chat_id=chat_id, file_path=file_path, caption=caption,
++                file_name=file_name, reply_to=reply_to, **kwargs,
++            )
++
+     async def send_typing(self, chat_id: str, metadata=None) -> None:
+         """DingTalk does not support typing indicators."""
+         pass
+@@ -1331,6 +1474,48 @@ class _IncomingHandler(
+                 if raw_flag:
+                     chatbot_msg.is_in_at_list = True
+ 
++            # === DingTalk file payload bridge ==============================
++            # SDK's ChatbotMessage.from_dict() does not map msgtype="file"
++            # payloads. The raw `data["content"]` carries downloadCode/fileName
++            # /fileId/spaceId. We synthesize a rich_text_content compatible
++            # shape so that the existing _resolve_media_codes() and
++            # _extract_media() pipeline picks it up as a DOCUMENT.
++            try:
++                if (
++                    isinstance(data, dict)
++                    and data.get("msgtype") == "file"
++                    and not getattr(chatbot_msg, "rich_text_content", None)
++                ):
++                    file_info = data.get("content") or {}
++                    if isinstance(file_info, dict) and file_info.get("downloadCode"):
++                        synthetic_item = {
++                            "type": "file",
++                            "downloadCode": file_info.get("downloadCode"),
++                            "fileName": file_info.get("fileName") or "",
++                            "fileId": file_info.get("fileId") or "",
++                            "spaceId": file_info.get("spaceId") or "",
++                        }
++
++                        class _SyntheticRichText:
++                            __slots__ = ("rich_text_list",)
++                            def __init__(self, items):
++                                self.rich_text_list = items
++
++                        chatbot_msg.rich_text_content = _SyntheticRichText([synthetic_item])
++                        # Force message_type so downstream knows this is non-text.
++                        try:
++                            chatbot_msg.message_type = "file"
++                        except Exception:
++                            pass
++                        logger.info(
++                            "[DingTalk] file payload bridged: name=%s",
++                            synthetic_item["fileName"],
++                        )
++            except Exception:
++                logger.exception("[DingTalk] file payload bridge failed")
++            # === END file payload bridge ===================================
++
++
+             msg_id = getattr(chatbot_msg, "message_id", None) or ""
+             conversation_id = getattr(chatbot_msg, "conversation_id", None) or ""
+ 
